@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -56,6 +54,7 @@ import com.arkster.app.data.NovelEntity
 import com.arkster.app.data.ChapterEntity
 import com.arkster.app.data.PreferencesManager
 import com.arkster.app.data.Theme
+import com.arkster.app.ui.theme.colorSchemeFor
 import com.arkster.app.data.NovelStatus
 import com.arkster.app.data.TextChapterContentRepository
 import kotlinx.coroutines.Dispatchers
@@ -88,33 +87,6 @@ sealed class MetadataSearchState {
     data class Loading(val novel: NovelEntity) : MetadataSearchState()
     data class Results(val novel: NovelEntity, val candidates: List<NovelMetadataCandidate>) : MetadataSearchState()
     data class Error(val novel: NovelEntity, val message: String) : MetadataSearchState()
-}
-
-// Warm, sepia-toned reading theme - lower contrast than pure light/dark, meant to
-// be easier on the eyes for long reading sessions (a common e-reader "paper" mode).
-//
-// NOTE: primaryContainer/onPrimaryContainer are explicitly set here too. Every other
-// role above overrides lightColorScheme()'s default, but these two were left out -
-// so anything using them (e.g. HomeScreen's "Browse All Novels" card) fell back to
-// Material3's stock light-purple/dark-purple pair, which clashes with this warm/sepia
-// palette and is what made that button look inconsistent with the rest of the theme.
-private fun warmPaperColorScheme() = lightColorScheme(
-    primary = Color(0xFF8B5E34),
-    onPrimary = Color(0xFFFFFBF5),
-    primaryContainer = Color(0xFFD9BE97),
-    onPrimaryContainer = Color(0xFF3E2C1C),
-    background = Color(0xFFF5ECD9),
-    onBackground = Color(0xFF3E2C1C),
-    surface = Color(0xFFF0E4CB),
-    onSurface = Color(0xFF3E2C1C),
-    surfaceVariant = Color(0xFFE6D7B8),
-    onSurfaceVariant = Color(0xFF4E3B26)
-)
-
-private fun colorSchemeFor(theme: Theme) = when (theme) {
-    Theme.LIGHT -> lightColorScheme()
-    Theme.DARK -> darkColorScheme()
-    Theme.WARM_PAPER -> warmPaperColorScheme()
 }
 
 class MainActivity : ComponentActivity() {
@@ -973,7 +945,8 @@ class MainActivity : ComponentActivity() {
                             LegalDocumentScreen(
                                 title = "Privacy Policy",
                                 sections = LegalContent.privacyPolicy,
-                                onBack = { currentScreen.value = Screen.Settings }
+                                onBack = { currentScreen.value = Screen.Settings },
+                                quickFacts = LegalContent.privacyQuickFacts
                             )
                         }
 
@@ -981,7 +954,8 @@ class MainActivity : ComponentActivity() {
                             LegalDocumentScreen(
                                 title = "Terms & Conditions",
                                 sections = LegalContent.termsAndConditions,
-                                onBack = { currentScreen.value = Screen.Settings }
+                                onBack = { currentScreen.value = Screen.Settings },
+                                quickFacts = LegalContent.termsQuickFacts
                             )
                         }
                     }
