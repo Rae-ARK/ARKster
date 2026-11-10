@@ -139,5 +139,9 @@ dependencies {
 
     // DocumentFile
     implementation("androidx.documentfile:documentfile:1.0.1")
+
+    // Plain JVM unit tests for the pure logic (see ScanReconcileTest). No Robolectric /
+    // instrumented setup on purpose - only code with no Android types is covered.
+    testImplementation("junit:junit:4.13.2")
 }
 

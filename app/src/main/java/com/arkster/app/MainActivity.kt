@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import com.arkster.app.ui.ChapterEditorScreen
+import com.arkster.app.ui.ChapterLoadErrorScreen
 import com.arkster.app.ui.AuthorPageScreen
 import com.arkster.app.ui.HomeScreen
 import com.arkster.app.ui.LegalContent
@@ -43,7 +44,10 @@ import com.arkster.app.ui.FictionBrowseScreen
 import com.arkster.app.data.AppDatabase
 import com.arkster.app.data.ArcEntity
 import com.arkster.app.data.AuthorEntity
+import com.arkster.app.data.ChapterLoadResult
 import com.arkster.app.data.ChapterOverrideEntity
+import com.arkster.app.data.DatabaseDowngradeException
+import com.arkster.app.data.decideStaleNovels
 import com.arkster.app.data.GoogleBooksMetadataProvider
 import com.arkster.app.data.NovelMetadataCandidate
 import com.arkster.app.data.ReadingProgressEntity
@@ -55,6 +59,7 @@ import com.arkster.app.data.Theme
 import com.arkster.app.data.NovelStatus
 import com.arkster.app.data.TextChapterContentRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -63,6 +68,9 @@ sealed class Screen {
     object Home : Screen()
     data class NovelDetail(val novel: NovelEntity) : Screen()
     data class Reader(val novelId: String, val chapter: ChapterEntity, val content: String) : Screen()
+    // Shown instead of Reader when a chapter's file can't be read at all (see
+    // ChapterLoadResult.Failed), so a read failure is never rendered as an empty chapter.
+    data class ChapterLoadError(val novelId: String, val chapter: ChapterEntity) : Screen()
     data class ChapterEditor(val novel: NovelEntity) : Screen()
     // Carries the previous screen so onBack can return to wherever the tap into the
     // author page came from (fiction page byline or chapter page's "About the author"
@@ -150,6 +158,25 @@ class MainActivity : ComponentActivity() {
         uri?.let { selectedUri ->
             contentResolver.takePersistableUriPermission(selectedUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             lifecycleScope.launch {
+                // Release the previously-persisted grant (if any) before overwriting it
+                // below. Android caps persisted URI grants per app (OEM-dependent,
+                // commonly low hundreds), and without this every re-pick of the library
+                // folder accumulates one permanent, never-released grant - eventually
+                // takePersistableUriPermission throws a SecurityException with no visible
+                // cause. The old value has to be read before setLibraryUri overwrites it,
+                // and only released if it's a different URI (re-picking the same folder
+                // must not drop the grant just taken above).
+                val oldUri = prefsManager.libraryUri.first()
+                if (oldUri != null && oldUri != selectedUri.toString()) {
+                    try {
+                        contentResolver.releasePersistableUriPermission(
+                            Uri.parse(oldUri),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (_: SecurityException) {
+                        // Grant was already gone - nothing to clean up.
+                    }
+                }
                 prefsManager.setLibraryUri(selectedUri.toString())
                 startScan(selectedUri)
             }
@@ -163,15 +190,23 @@ class MainActivity : ComponentActivity() {
         // deleted folders, etc), but this wraps the whole thing defensively too - a
         // stray DB exception here should never be allowed to crash the app on startup;
         // worst case the user sees a stale/partial library and can retry from Settings.
-        // Tracks which novel IDs this scan pass actually found, so onScanCompleted below
-        // can remove DB rows (and their cascaded arcs/chapters/overrides/progress) for
-        // novels whose folder is genuinely gone - see bugs.md Bug 4. A novel that hits
-        // the catch block below and never reaches the upsert is deliberately NOT added
-        // here, matching the same accepted tradeoff scanChaptersForNovel's
-        // seenChapterIds/seenArcIds already make for a single skipped item.
+        // Tracks which novel IDs this scan pass found, so onScanCompleted below can remove
+        // DB rows (and their cascaded arcs/chapters/overrides/progress) for novels whose
+        // folder is gone - see bugs.md Bug 4 and Bug 5. A novel is marked seen the moment
+        // its folder shows up in the listing (onNovelFolderSeen), BEFORE any I/O that can
+        // fail for it - otherwise a novel that throws while its metadata/cover is read, or
+        // while it's merged/upserted, would look identical to a deleted one and be
+        // cascade-deleted along with its manual chapter edits and reading progress.
         val seenNovelIds = mutableSetOf<String>()
+        // True only when this pass actually found an authors/ folder. When false, this pass
+        // never got to look (transient SAF issue), so it must not be read as "the authors
+        // were deleted" - see onAuthorsDiscovered and the authorId merge below.
+        var authorsFolderFound = false
+        // Shown after the scan if cleanup was deliberately skipped (see onScanCompleted).
+        var cleanupNote: String? = null
         try {
             scanner.scanRoot(treeUri,
+                onNovelFolderSeen = { novelId -> seenNovelIds.add(novelId) },
                 onDiscovered = { scanned, novelFolder ->
                     try {
                         // scanRoot builds a fresh NovelEntity every scan - pageSize and
@@ -188,20 +223,19 @@ class MainActivity : ComponentActivity() {
                         // actually takes effect), falling back to whatever was already saved
                         // only for fields this scan didn't find a value for.
                         //
-                        // authorId is deliberately NOT included in that fallback (unlike the
-                        // free-text `author` right next to it): ScannerImpl resolves it fresh
-                        // every single scan from that scan's authors/ folder contents (see
-                        // "Linking a fiction to an author" in AUTHOR_PAGE_AND_CHAPTER_REDESIGN.md),
-                        // not just from this fiction's own metadata.json - so unlike `author`/
-                        // `description`/etc, a null `scanned.authorId` isn't "this scan didn't
-                        // look," it's "this scan looked and the link no longer resolves" (the
-                        // authors/<id>.json was deleted or renamed). Falling back to the old
-                        // `existing.authorId` here would make a resolved author link permanent
-                        // even after its source file is gone - the fiction page and chapter
-                        // page would keep pointing at a dead author. Leaving it out of this
-                        // copy() lets `scanned.authorId` (including null) win outright, the
-                        // same way `coverUri` already does by simply not appearing in this
-                        // copy() call's argument list at all.
+                        // authorId is only conditionally carried over (unlike the free-text
+                        // `author` right next to it): ScannerImpl resolves it fresh every
+                        // scan from that scan's authors/ folder contents (see "Linking a
+                        // fiction to an author" in AUTHOR_PAGE_AND_CHAPTER_REDESIGN.md). When
+                        // that scan actually found authors/, a null `scanned.authorId` means
+                        // "this scan looked and the link no longer resolves" (the
+                        // authors/<id>.json was deleted or renamed), so it wins outright -
+                        // falling back to `existing.authorId` would make a link permanent
+                        // after its source file is gone. When the scan did NOT find authors/
+                        // at all, it never got to look: a null `scanned.authorId` then says
+                        // nothing about the link, so keep the existing one rather than
+                        // silently dropping a working author card until the next scan that
+                        // reaches authors/.
                         val existing = db.novelDao().findById(scanned.id)
                         val novel = if (existing != null) {
                             val remoteFetched = existing.metadataFetchedAt != null
@@ -209,6 +243,7 @@ class MainActivity : ComponentActivity() {
                                 pageSize = existing.pageSize,
                                 readingStatus = existing.readingStatus,
                                 author = scanned.author ?: existing.author,
+                                authorId = if (authorsFolderFound) scanned.authorId else (scanned.authorId ?: existing.authorId),
                                 description = if (remoteFetched) existing.description else (scanned.description ?: existing.description),
                                 genres = if (remoteFetched) existing.genres else (scanned.genres ?: existing.genres),
                                 remoteCoverUrl = existing.remoteCoverUrl,
@@ -236,35 +271,52 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 },
-                onAuthorsDiscovered = { discoveredAuthors ->
+                onAuthorsDiscovered = { discoveredAuthors, found ->
+                    authorsFolderFound = found
                     // Same diff-and-remove pattern scanChaptersForNovel already uses for
                     // arcs: upsert everything this scan found under authors/, then drop
                     // any previously-known author row that scan didn't see this time
-                    // (its authors/<id>.json was deleted or renamed).
-                    val seenIds = discoveredAuthors.map { it.id }.toSet()
-                    discoveredAuthors.forEach { db.authorDao().upsert(it) }
-                    db.authorDao().all().filter { it.id !in seenIds }.forEach { stale ->
-                        db.authorDao().delete(stale.id)
+                    // (its authors/<id>.json was deleted or renamed). Only when authors/
+                    // was actually found - an empty list from a folder that couldn't be
+                    // found must never be read as "delete every known author".
+                    if (found) {
+                        val seenIds = discoveredAuthors.map { it.id }.toSet()
+                        discoveredAuthors.forEach { db.authorDao().upsert(it) }
+                        db.authorDao().all().filter { it.id !in seenIds }.forEach { stale ->
+                            db.authorDao().delete(stale.id)
+                        }
                     }
                 },
-                onScanCompleted = {
-                    // See bugs.md Bug 4: this used to be a `novels.clear()` at the call
-                    // site in Settings' onRescan, which cleared the UI list *before*
-                    // scanning rather than reconciling it against a completed scan. That
-                    // meant every manual rescan flashed the whole library to empty while
-                    // novels trickled back in one at a time, and - worse - any novel this
-                    // particular pass failed to rediscover (a transient SAF hiccup, the
-                    // user backing out mid-scan, etc) stayed permanently missing from the
-                    // UI even though its row was never touched in the DB. Doing the
-                    // removal here instead, keyed off seenNovelIds and gated on a
-                    // genuine onScanCompleted (never fired on an aborted/partial scan -
-                    // see ScannerImpl.scanRoot), means the UI only ever loses a novel
-                    // when this scan actually confirmed its folder is gone.
-                    val staleIds = db.novelDao().all().map { it.id }.filter { it !in seenNovelIds }.toSet()
-                    staleIds.forEach { db.novelDao().delete(it) }
-                    if (staleIds.isNotEmpty()) {
-                        withContext(Dispatchers.Main) {
-                            novels.removeAll { it.id in staleIds }
+                onScanCompleted = { sawAnyNovelFolders ->
+                    // See bugs.md Bug 4 (this used to be a `novels.clear()` in Settings'
+                    // onRescan) and Bug 5. Deleting a novel row cascades to its arcs,
+                    // chapters, chapter_overrides and reading_progress - none of which a
+                    // rescan can regenerate - so one pass is not allowed to be proof of
+                    // deletion on its own: a SAF provider may return a partial or empty
+                    // listing. decideStaleNovels (unit-tested) skips cleanup entirely on an
+                    // empty listing over a non-empty library, and otherwise only deletes a
+                    // novel that was also missing on the previous completed scan.
+                    val decision = decideStaleNovels(
+                        sawAnyNovelFolders = sawAnyNovelFolders,
+                        dbNovelIds = db.novelDao().all().map { it.id },
+                        seenNovelIds = seenNovelIds,
+                        pendingMissing = loadPendingMissingNovelIds()
+                    )
+                    if (decision.skipped) {
+                        cleanupNote = "Scan found no novel folders, but the library isn't " +
+                            "empty - skipped cleanup this pass to avoid losing data. " +
+                            "Rescan to retry."
+                    } else {
+                        decision.deleteNow.forEach { db.novelDao().delete(it) }
+                        savePendingMissingNovelIds(decision.pendingNext)
+                        if (decision.deleteNow.isNotEmpty()) {
+                            withContext(Dispatchers.Main) {
+                                novels.removeAll { it.id in decision.deleteNow }
+                            }
+                        }
+                        if (decision.pendingNext.isNotEmpty()) {
+                            cleanupNote = "${decision.pendingNext.size} novel(s) not found this " +
+                                "scan - will be removed if still missing next scan."
                         }
                     }
                 },
@@ -278,7 +330,7 @@ class MainActivity : ComponentActivity() {
             refreshRecentlyRead()
             withContext(Dispatchers.Main) {
                 scanProgress.value = null
-                scanMessage.value = ""
+                scanMessage.value = cleanupNote ?: ""
             }
         } catch (e: Exception) {
             withContext(Dispatchers.Main) {
@@ -353,6 +405,35 @@ class MainActivity : ComponentActivity() {
             }
         }
         loadNovelDetails(novel)
+    }
+
+    // Novel ids that were missing from the most recently completed scan but not yet
+    // deleted - see decideStaleNovels. Persisted (not in-memory) because this app scans
+    // once per launch: a purely in-memory set would mean a genuinely deleted folder only
+    // disappears after two scans in the same session. Stored as a plain string set; ids
+    // that no longer exist in the DB are simply ignored.
+    private fun loadPendingMissingNovelIds(): Set<String> =
+        getSharedPreferences(SCAN_PREFS, MODE_PRIVATE)
+            .getStringSet(PENDING_MISSING_KEY, emptySet())
+            ?.toSet()
+            ?: emptySet()
+
+    private fun savePendingMissingNovelIds(ids: Set<String>) {
+        getSharedPreferences(SCAN_PREFS, MODE_PRIVATE)
+            .edit()
+            .putStringSet(PENDING_MISSING_KEY, ids)
+            .apply()
+    }
+
+    // Loads a chapter's text and opens the reader on it. A read failure (lost SAF
+    // permission, provider hiccup, file moved or deleted) goes to ChapterLoadError - with
+    // a retry - instead of opening the reader on an empty chapter that looks exactly like
+    // a genuinely empty file, and against which reading progress would then be saved.
+    private suspend fun openChapter(novelId: String, chapter: ChapterEntity) {
+        currentScreen.value = when (val result = contentRepo.getTextContent(chapter.sourcePath)) {
+            is ChapterLoadResult.Ok -> Screen.Reader(novelId, chapter, result.content.body)
+            is ChapterLoadResult.Failed -> Screen.ChapterLoadError(novelId, chapter)
+        }
     }
 
     private suspend fun saveReadingProgress(novelId: String, chapterId: String, progress: Float) {
@@ -466,6 +547,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val CRASH_PREFS = "arkster_crash_info"
         private const val CRASH_KEY = "last_crash"
+        private const val SCAN_PREFS = "arkster_scan_state"
+        private const val PENDING_MISSING_KEY = "pending_missing_novel_ids"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -522,6 +605,13 @@ class MainActivity : ComponentActivity() {
             scanner = ScannerImpl(this)
             prefsManager = PreferencesManager(this)
             contentRepo = TextChapterContentRepository(this)
+        } catch (e: DatabaseDowngradeException) {
+            // Room refusing to open a database written by a newer version of the app - not
+            // the "crashed before drawing a single frame" failure the catch-all below is
+            // for. The message is already user-facing (AppDatabase.create()), so show it
+            // directly instead of a class-name-plus-stack-trace screen.
+            renderCrashScreen("Can't open your library", e.message ?: "")
+            return
         } catch (e: Throwable) {
             renderCrashScreen(e)
             return
@@ -664,8 +754,7 @@ class MainActivity : ComponentActivity() {
                                                 // correctly-scoped chapter list to compute neighbors.
                                                 loadNovelDetails(novel)
                                                 readerAuthor.value = novel.authorId?.let { db.authorDao().findById(it) }
-                                                val chapterContent = contentRepo.getTextContent(chapter.sourcePath)
-                                                currentScreen.value = Screen.Reader(novel.id, chapter, chapterContent.body)
+                                                openChapter(novel.id, chapter)
                                             }
                                         } else {
                                             loadNovelDetails(novel)
@@ -711,8 +800,7 @@ class MainActivity : ComponentActivity() {
                                         db.novelDao().updateReadingStatus(novel.id, NovelStatus.IN_PROGRESS.name)
                                         refreshRecentlyRead()
                                         readerAuthor.value = novel.authorId?.let { db.authorDao().findById(it) }
-                                        val chapterContent = contentRepo.getTextContent(chapter.sourcePath)
-                                        currentScreen.value = Screen.Reader(novel.id, chapter, chapterContent.body)
+                                        openChapter(novel.id, chapter)
                                     }
                                 },
                                 onResizePages = { pageSize ->
@@ -774,8 +862,7 @@ class MainActivity : ComponentActivity() {
                                     { progress: Float ->
                                         lifecycleScope.launch {
                                             saveReadingProgress(reader.novelId, reader.chapter.id, progress)
-                                            val chapterContent = contentRepo.getTextContent(prev.sourcePath)
-                                            currentScreen.value = Screen.Reader(reader.novelId, prev, chapterContent.body)
+                                            openChapter(reader.novelId, prev)
                                         }
                                     }
                                 },
@@ -783,8 +870,7 @@ class MainActivity : ComponentActivity() {
                                     { progress: Float ->
                                         lifecycleScope.launch {
                                             saveReadingProgress(reader.novelId, reader.chapter.id, progress)
-                                            val chapterContent = contentRepo.getTextContent(next.sourcePath)
-                                            currentScreen.value = Screen.Reader(reader.novelId, next, chapterContent.body)
+                                            openChapter(reader.novelId, next)
                                         }
                                     }
                                 },
@@ -793,6 +879,21 @@ class MainActivity : ComponentActivity() {
                                     if (authorId != null) {
                                         currentScreen.value = Screen.Author(authorId, from = currentScreen.value)
                                     }
+                                }
+                            )
+                        }
+
+                        is Screen.ChapterLoadError -> {
+                            val screen = currentScreen.value as Screen.ChapterLoadError
+                            ChapterLoadErrorScreen(
+                                chapterTitle = screen.chapter.title,
+                                onRetry = {
+                                    lifecycleScope.launch { openChapter(screen.novelId, screen.chapter) }
+                                },
+                                onBack = {
+                                    val novel = novels.firstOrNull { it.id == screen.novelId }
+                                    currentScreen.value =
+                                        if (novel != null) Screen.NovelDetail(novel) else Screen.Home
                                 }
                             )
                         }
@@ -887,6 +988,16 @@ class MainActivity : ComponentActivity() {
                 }
                 }
 
+                // The lookup runs on lifecycleScope, so it outlives the fiction page it was
+                // started from. This dialog is a top-level overlay, not scoped to that page:
+                // without a check, tapping "Fetch info", backing out (or dismissing the
+                // loading dialog) and opening another fiction made the result pop up over
+                // whatever was on screen - and tapping a candidate then wrote the fetched
+                // info onto the ORIGINAL novel (state.novel), with nothing visible to say so.
+                // Results/Error are therefore only shown, and only applied, while that same
+                // novel's page is the current screen; otherwise they are silently dropped.
+                // Loading has no apply action to misattribute, so it's always safe to show.
+                val detailNovelId = (currentScreen.value as? Screen.NovelDetail)?.novel?.id
                 when (val state = metadataSearchState.value) {
                     is MetadataSearchState.Loading -> {
                         MetadataSearchDialog(
@@ -899,24 +1010,32 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     is MetadataSearchState.Results -> {
-                        MetadataSearchDialog(
-                            novelTitle = state.novel.title,
-                            isLoading = false,
-                            errorMessage = null,
-                            candidates = state.candidates,
-                            onCandidateSelected = { candidate -> applyMetadata(state.novel, candidate) },
-                            onDismiss = { metadataSearchState.value = MetadataSearchState.Idle }
-                        )
+                        if (state.novel.id == detailNovelId) {
+                            MetadataSearchDialog(
+                                novelTitle = state.novel.title,
+                                isLoading = false,
+                                errorMessage = null,
+                                candidates = state.candidates,
+                                onCandidateSelected = { candidate -> applyMetadata(state.novel, candidate) },
+                                onDismiss = { metadataSearchState.value = MetadataSearchState.Idle }
+                            )
+                        } else {
+                            LaunchedEffect(state) { metadataSearchState.value = MetadataSearchState.Idle }
+                        }
                     }
                     is MetadataSearchState.Error -> {
-                        MetadataSearchDialog(
-                            novelTitle = state.novel.title,
-                            isLoading = false,
-                            errorMessage = state.message,
-                            candidates = emptyList(),
-                            onCandidateSelected = {},
-                            onDismiss = { metadataSearchState.value = MetadataSearchState.Idle }
-                        )
+                        if (state.novel.id == detailNovelId) {
+                            MetadataSearchDialog(
+                                novelTitle = state.novel.title,
+                                isLoading = false,
+                                errorMessage = state.message,
+                                candidates = emptyList(),
+                                onCandidateSelected = {},
+                                onDismiss = { metadataSearchState.value = MetadataSearchState.Idle }
+                            )
+                        } else {
+                            LaunchedEffect(state) { metadataSearchState.value = MetadataSearchState.Idle }
+                        }
                     }
                     is MetadataSearchState.Idle -> {}
                 }

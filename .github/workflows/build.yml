@@ -44,6 +44,9 @@ jobs:
       # still fails correctly if the build fails.
       run: ./gradlew assembleDebug --stacktrace 2>&1 | tee build-output.log
 
+    - name: Unit tests
+      run: ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee -a build-output.log
+
     - name: Upload APK artifact
       uses: actions/upload-artifact@v4
       with:
