@@ -65,7 +65,7 @@ jobs:
       run: ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee -a build-output.log
 
     - name: Upload APK artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: arkster-debug-apk
         path: app/build/outputs/apk/debug/*.apk
@@ -73,7 +73,7 @@ jobs:
 
     - name: Upload Build Logs on failure
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: build-logs
         path: |
