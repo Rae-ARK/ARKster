@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # Root build.gradle.kts/settings.gradle.kts pin Kotlin/AGP plugin
+  # versions; app/ and docs/kotlin-design-patterns/ carry their own
+  # module-level dependencies. Dependabot's gradle ecosystem walks
+  # the project from this directory, so one entry covers all modules.
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "deps"
+
+  # Actions used by build.yml and release.yml (checkout, setup-java,
+  # setup-gradle, upload-artifact). CI-privileged code, tracked the
+  # same way as the app's own dependencies above, not an afterthought.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"
